@@ -7,6 +7,7 @@ import "vendor:curl"
 import "base:runtime"
 import "core:log"
 import "core:strings"
+import "core:sync"
 
 
 
@@ -17,7 +18,9 @@ Service :: struct {
     Spec: struct {
         Name: string,
         Labels: map[string]string
-    }
+    },
+
+    tasks: [dynamic]Task
 }
 
 Task :: struct {
@@ -51,6 +54,8 @@ write_fn :: proc "c" (buffer: [^]u8, size: uint, nitems: uint, outstream: rawptr
 }
 
 encode_query :: proc(query: map[string]string) -> strings.Builder {
+
+    fmt.printf("query=%v\n", query)
     query_buf := strings.builder_make()
 
     if query != nil {
@@ -142,7 +147,7 @@ fetch_services :: proc () -> []Service {
     return services[:]
 }
 
-fetch_stacks :: proc() -> []string {
+fetch_stacks :: proc() -> ([]Service, []string) {
     data := get_request("localhost:23750/services")
 
     services := [dynamic]Service{}
@@ -162,10 +167,10 @@ fetch_stacks :: proc() -> []string {
         append(&stacks, s)
     }
 
-    return stacks[:]
+    return services[:], stacks[:]
 }
 
-fetch_service_tasks :: proc(service_name: string) -> []Task {
+fetch_service_tasks :: proc(app_state: ^AppState, service_names: []string) {
 
     handle := curl.easy_init()
     log.assertf(handle != nil, "Curl initialisation failed to create handle")
@@ -173,10 +178,21 @@ fetch_service_tasks :: proc(service_name: string) -> []Task {
 
     query := make(map[string]string)
 
-    query["filters"] = fmt.tprintf(`{"service":["%s"]}`, service_name)
+    buf := strings.builder_make(context.temp_allocator)
 
-    data := get_request("localhost:23750/tasks?filters=", query)
+    for name, i in service_names {
+        strings.write_rune(&buf, '"')
+        strings.write_string(&buf, name)
+        strings.write_rune(&buf, '"')
 
+        if i < len(service_names) -1 {
+            strings.write_rune(&buf, ',')
+        }
+    }
+
+    query["filters"] = fmt.tprintf(`{{"service":[%s]}}`, strings.to_string(buf))
+
+    data := get_request("localhost:23750/tasks", query)
 
     tasks := [dynamic]Task{}
 
@@ -184,10 +200,20 @@ fetch_service_tasks :: proc(service_name: string) -> []Task {
 
     if err != nil {
         fmt.printf("error json: %v\n", err)
-        return nil
+        return
     }
 
-    return tasks[:]
+
+    sync.mutex_lock(&app_state.mutex)
+
+    for task in tasks {
+        for &service in app_state.stack_selected_services {
+            if task.ServiceID == service.ID {
+                append(&service.tasks, task)
+            }
+        }
+    }
+
 }
 
 fetch_stack_services :: proc(stack_name: string) -> []Service {
@@ -198,9 +224,9 @@ fetch_stack_services :: proc(stack_name: string) -> []Service {
 
     query := make(map[string]string)
 
-    query["filters"] = fmt.tprintf(`{"label":["com.docker.stack.namespace=%s"]}`, stack_name)
+    query["filters"] = fmt.tprintf(`{{"label":["com.docker.stack.namespace=%s"]}}`, stack_name)
 
-    data := get_request("localhost:23750/tasks?filters=", query)
+    data := get_request("localhost:23750/services", query)
 
     services := [dynamic]Service{}
 
@@ -213,3 +239,4 @@ fetch_stack_services :: proc(stack_name: string) -> []Service {
 
     return services[:]
 }
+
